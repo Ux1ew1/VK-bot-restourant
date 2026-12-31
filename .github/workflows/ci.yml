@@ -1,0 +1,39 @@
+name: Checks
+on: [push, pull_request]
+permissions:
+  contents: read
+jobs:
+  backend:
+    runs-on: ubuntu-latest
+    env:
+      POSTGRES_PASSWORD: ci-only
+      DATABASE_URL: postgresql+psycopg://assistant:ci-only@localhost:5432/assistant
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-python@v5
+        with:
+          python-version: '3.12'
+      - run: docker compose up -d --wait db
+      - working-directory: backend
+        run: |
+          pip install -r requirements.txt
+          alembic upgrade head
+          alembic check
+          python -m pytest
+          alembic downgrade base
+      - run: |
+          docker compose up -d --build panel
+          curl --retry 8 --retry-connrefused -fsS localhost:8080/
+          curl --retry 5 -fsS localhost:8080/api/health | grep '"database":"ok"'
+  frontend:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-node@v4
+        with:
+          node-version: 24
+      - working-directory: frontend
+        run: |
+          npm ci
+          npm test
+          npm run build

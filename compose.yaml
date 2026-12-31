@@ -1,0 +1,47 @@
+x-backend: &backend
+  build: ./backend
+  environment:
+    POSTGRES_PASSWORD: ${POSTGRES_PASSWORD:-}
+services:
+  db:
+    image: postgres:16-alpine
+    environment:
+      POSTGRES_DB: assistant
+      POSTGRES_USER: assistant
+      POSTGRES_PASSWORD: ${POSTGRES_PASSWORD:-}
+    volumes: [data:/var/lib/postgresql/data]
+    healthcheck:
+      test: ["CMD", "pg_isready", "-U", "assistant", "-d", "assistant"]
+      interval: 3s
+      timeout: 3s
+      retries: 20
+  migrate:
+    <<: *backend
+    command: alembic upgrade head
+    depends_on:
+      db: {condition: service_healthy}
+  api:
+    <<: *backend
+    depends_on:
+      migrate: {condition: service_completed_successfully}
+    healthcheck:
+      test: ["CMD", "python", "-c", "import urllib.request; urllib.request.urlopen('http://localhost:8000/api/health')"]
+      interval: 4s
+      timeout: 3s
+      retries: 15
+  panel:
+    build: ./frontend
+    ports: ["127.0.0.1:8080:80"]
+    depends_on:
+      api: {condition: service_healthy}
+  bot:
+    profiles: [vk]
+    build: ./backend
+    restart: unless-stopped
+    command: python -m app.vk
+    environment:
+      VK_TOKEN: ${VK_TOKEN:-}
+      VK_GROUP_ID: ${VK_GROUP_ID:-}
+      VK_API_VERSION: ${VK_API_VERSION:-5.199}
+volumes:
+  data:
