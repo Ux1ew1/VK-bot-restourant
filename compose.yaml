@@ -22,6 +22,15 @@ services:
       db: {condition: service_healthy}
   api:
     <<: *backend
+    volumes: [requests:/srv/requests]
+    environment:
+      POSTGRES_PASSWORD: ${POSTGRES_PASSWORD:-}
+      VK_GROUP_ID: ${VK_GROUP_ID:-}
+      ADMIN_PASSWORD: ${ADMIN_PASSWORD:-}
+      POLZA_API_KEY: ${POLZA_API_KEY:-}
+      POLZA_MODEL: ${POLZA_MODEL:-qwen/qwen4-35b-a3b}
+      VK_ADMIN_IDS: ${VK_ADMIN_IDS:-}
+      BOT_DB_PATH: /srv/requests/aviator.db
     depends_on:
       migrate: {condition: service_completed_successfully}
     healthcheck:
@@ -38,10 +47,20 @@ services:
     profiles: [vk]
     build: ./backend
     restart: unless-stopped
+    volumes: [requests:/srv/requests]
     command: python -m app.vk
     environment:
       VK_TOKEN: ${VK_TOKEN:-}
+      VK_ADMIN_IDS: ${VK_ADMIN_IDS:-}
       VK_GROUP_ID: ${VK_GROUP_ID:-}
       VK_API_VERSION: ${VK_API_VERSION:-5.199}
+      POLZA_API_KEY: ${POLZA_API_KEY:-}
+      POLZA_MODEL: ${POLZA_MODEL:-qwen/qwen4-35b-a3b}
+      MENU_URL: ${MENU_URL:-}
+      BAR_URL: ${BAR_URL:-}
+      COFFEE_URL: ${COFFEE_URL:-}
+      SECOND_PHONE: ${SECOND_PHONE:-}
+      BOT_DB_PATH: /srv/requests/aviator.db
 volumes:
   data:
+  requests:

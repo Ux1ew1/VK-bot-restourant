@@ -4,6 +4,7 @@
 *.key
 *.log
 *.db
+*.db-*
 .venv/
 .pg/
 .pgdata/

@@ -1,4 +1,6 @@
-from sqlalchemy import ForeignKey, JSON, UniqueConstraint
+from datetime import date
+
+from sqlalchemy import BigInteger, ForeignKey, JSON, UniqueConstraint
 from sqlalchemy.orm import Mapped, mapped_column
 from .db import Base
 
@@ -27,3 +29,20 @@ class BookingRequest(Base):
     channel: Mapped[str]
     external_user: Mapped[str]
     answers: Mapped[dict] = mapped_column(JSON)
+    status: Mapped[str] = mapped_column(server_default="legacy")
+    due_at: Mapped[float | None] = mapped_column(index=True)
+    notify: Mapped[bool] = mapped_column(server_default="0")
+    last_event: Mapped[int | None] = mapped_column(BigInteger)
+
+
+class Event(Base):
+    __tablename__ = "events"
+    id: Mapped[int] = mapped_column(primary_key=True)
+    venue_id: Mapped[int] = mapped_column(ForeignKey("venues.id"))
+    start: Mapped[date]
+    end: Mapped[date]
+    since: Mapped[str | None]
+    until: Mapped[str | None]
+    message: Mapped[str]
+    closed: Mapped[bool]
+    guests: Mapped[int | None]
