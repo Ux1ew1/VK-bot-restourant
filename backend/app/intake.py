@@ -1,5 +1,6 @@
 import logging
 import os
+import re
 import threading
 import time
 from datetime import datetime
@@ -12,9 +13,9 @@ from sqlalchemy import URL, create_engine, select
 from sqlalchemy.exc import SQLAlchemyError
 from sqlalchemy.orm import Session
 
-from .booking import cancellation_number, closure, guest_action, next_field, ready, review, use_profile
+from .booking import cancellation_number, closure, guest_action, next_field, ready, restart_command, review, use_profile
 from .models import BookingRequest
-from .schedule import AdminChat, calendar, describe, venue_id
+from .schedule import AdminChat, admins, calendar, describe, venue_id
 from .polza import MOSCOW, Polza
 from .ports import Channel
 
@@ -53,6 +54,14 @@ class Intake:
 
     def receive(self, peer: int, text: str, event_id: int):
         with self.lock, Session(self.engine, expire_on_commit=False) as db:
+            if match := re.fullmatch(r"/reset\s+([1-9][0-9]{0,9})", text.strip(), re.I):
+                if peer in admins(db, self.venue_id):
+                    self.dialogue.drafts.pop(int(match[1]), None)
+                    answer = "Черновик гостя очищен. Заявки сохранены."
+                else:
+                    answer = "Команда доступна только администраторам."
+                self.channel.send(peer, answer, event_id)
+                return
             response = self.admin.respond(db, self.venue_id, peer, text, datetime.now(MOSCOW))
             if response:
                 self.channel.send(peer, response, event_id)
@@ -65,7 +74,7 @@ class Intake:
                 if target is None or target.status not in ("pending", "accepted", "review"):
                     self.channel.send(peer, "Такой активной заявки нет.", event_id)
                     return
-                if target.status in ("pending", "review"):
+                if self.dialogue.linked(peer, target.id):
                     self.dialogue.drafts.pop(peer, None)
                 self.cancel(target, event_id)
                 db.commit()
@@ -73,15 +82,23 @@ class Intake:
                 return
             if latest and latest.last_event is not None and latest.last_event >= event_id:
                 return
-            pending = latest if latest and latest.status in ("pending", "review") else None
-            if pending:
-                self.dialogue.remember(peer, pending.answers)
+            if restart := restart_command(text):
+                self.dialogue.drafts.pop(peer, None)
+                answer = "Черновик очищен. Ранее отправленные заявки сохранены."
+                if restart == "new":
+                    self.dialogue.remember(peer, {})
+                    answer += " " + review({}, self.dialogue.contacts)
+                self.channel.send(peer, answer, event_id)
+                return
+            pending = (latest if latest and latest.status in ("pending", "review")
+                       and self.dialogue.linked(peer, latest.id) else None)
             before = self.dialogue.draft(peer)
             action = guest_action(text, pending is not None and pending.status == "pending")
             if before and before.get("_suggested") and action == "confirm":
                 action = None
             if action:
-                answer = self.act(db, peer, action, latest, before, event_id)
+                target = pending if before is not None else latest
+                answer = self.act(db, peer, action, target, before, event_id)
                 db.commit()
                 self.channel.send(peer, answer, event_id)
                 return
@@ -97,7 +114,7 @@ class Intake:
                 self.channel.send(peer, answer, event_id, documents=documents)
                 return
             if after is None or next_field(after):
-                if pending:
+                if pending and after is not None:
                     pending.status = "superseded"
                     pending.due_at = None
                     pending.last_event = event_id
@@ -115,9 +132,11 @@ class Intake:
             request.due_at = None
             db.add(request)
             db.commit()
+            self.dialogue.remember(peer, after, request.id)
             self.send_review(db, request, answer, documents)
 
     def send_review(self, db, request, answer, documents=()):
+        answer += f"\nДля отмены именно этой заявки напишите «Отменить заявку №{request.id}»."
         self.channel.send(int(request.external_user), answer, request.last_event, documents=documents)
         request.status = "pending"
         request.due_at = time.time() + 600
@@ -142,10 +161,12 @@ class Intake:
             self.cancel(latest, event_id)
             answer = f"Заявка №{latest.id} отменена."
         elif latest.status == "accepted":
-            return accepted(latest.id)
+            return "Нет заявки, ожидающей подтверждения."
         elif conflict := closure(calendar(db, self.venue_id), latest.answers):
             latest.status = "blocked"
             latest.due_at = None
+            if self.dialogue.linked(peer, latest.id):
+                self.dialogue.remember(peer, {k: v for k, v in latest.answers.items() if k != "day"})
             return describe(conflict) + " Выберите другую дату или время."
         elif latest.status != "pending" or not ready(latest.answers, datetime.now(MOSCOW)):
             return "Проверьте дату и время и уточните данные заявки."
@@ -160,6 +181,7 @@ class Intake:
 
     def tick(self):
         with self.lock, Session(self.engine, expire_on_commit=False) as db:
+            self.dialogue.prune()
             due = self.requests().where(
                 BookingRequest.status == "pending", BookingRequest.due_at <= time.time()
             )
@@ -171,6 +193,8 @@ class Intake:
                 request.due_at = None
                 request.notify = True
                 peer = int(request.external_user)
+                if not self.dialogue.linked(peer, request.id):
+                    continue
                 if request.status == "blocked":
                     answers = request.answers.copy()
                     answers.pop("day", None)
@@ -179,13 +203,18 @@ class Intake:
                     self.dialogue.drafts.pop(peer, None)
             db.commit()
             for request in db.scalars(self.requests().where(BookingRequest.status == "review")).all():
+                peer = int(request.external_user)
                 if closure(calendar(db, self.venue_id), request.answers):
                     request.status = "blocked"
+                    if self.dialogue.linked(peer, request.id):
+                        self.dialogue.drafts.pop(peer)
                     request.notify = True
                     db.commit()
                     continue
                 if not ready(request.answers, datetime.now(MOSCOW)):
                     request.status = "expired"
+                    if self.dialogue.linked(peer, request.id):
+                        self.dialogue.drafts.pop(peer)
                     db.commit()
                     continue
                 try:

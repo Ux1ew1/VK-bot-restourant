@@ -2,6 +2,7 @@ import json
 import logging
 import os
 from collections import OrderedDict
+from dataclasses import dataclass
 from datetime import date, datetime, timedelta, timezone
 from pathlib import Path
 from time import monotonic
@@ -11,11 +12,19 @@ from pydantic import BaseModel, ConfigDict, Field
 
 from .booking import NAME, PHONE, applies, closure, next_field, review, time_reply, update_draft, use_profile
 from .schedule import describe
-from .menus import MENUS, menu_request
+from .menus import MENUS, PDF_REQUEST, menu_request
 
 PROMPT = Path(__file__).with_name("aviator.txt").read_text(encoding="utf-8")
 MOSCOW = timezone(timedelta(hours=3))
 DEFAULT_MODEL = "qwen/qwen4-35b-a3b"
+
+
+@dataclass
+class Draft:
+    expires: float
+    day: date
+    answers: dict
+    request_id: int | None = None
 
 
 class Changes(BaseModel):
@@ -37,7 +46,7 @@ class Polza:
         self.client = client
         self.key = key
         self.model = os.getenv("POLZA_MODEL") or DEFAULT_MODEL
-        self.drafts: OrderedDict[int, tuple[float, dict]] = OrderedDict()
+        self.drafts: OrderedDict[int, Draft] = OrderedDict()
         self.contacts = ", ".join(filter(None, ["+79999999999", os.getenv("SECOND_PHONE")]))
 
     def parse(self, text: str, draft: dict | None, now: datetime) -> Intent:
@@ -67,13 +76,25 @@ class Polza:
         response.raise_for_status()
         return response.json()["choices"][0]["message"]["content"]
 
-    def draft(self, peer: int) -> dict | None:
-        while self.drafts and next(iter(self.drafts.values()))[0] <= monotonic():
+    def prune(self):
+        now, today = monotonic(), datetime.now(MOSCOW).date()
+        while self.drafts:
+            first = next(iter(self.drafts.values()))
+            if first.expires > now and first.day == today:
+                break
             self.drafts.popitem(last=False)
-        return self.drafts.get(peer, (0, None))[1]
 
-    def remember(self, peer: int, answers: dict):
-        self.drafts[peer] = (monotonic() + 1800, answers)
+    def draft(self, peer: int) -> dict | None:
+        self.prune()
+        entry = self.drafts.get(peer)
+        return entry.answers if entry else None
+
+    def linked(self, peer: int, request_id: int) -> bool:
+        self.prune()
+        return peer in self.drafts and self.drafts[peer].request_id == request_id
+
+    def remember(self, peer: int, answers: dict, request_id: int | None = None):
+        self.drafts[peer] = Draft(monotonic() + 1800, datetime.now(MOSCOW).date(), answers, request_id)
         self.drafts.move_to_end(peer)
         if len(self.drafts) > 1000:
             self.drafts.popitem(last=False)
@@ -82,6 +103,8 @@ class Polza:
               documents: list[str] | None = None) -> str:
         now = datetime.now(MOSCOW)
         draft = self.draft(peer)
+        if draft is not None and text.strip():
+            self.remember(peer, draft, self.drafts[peer].request_id)
         if not text.strip():
             return "Пожалуйста, напишите вопрос текстом."
         field = next_field(draft) if draft is not None else None
@@ -111,6 +134,9 @@ class Polza:
                 logging.warning("Polza: %s", type(error).__name__)
                 return f"Сейчас не получается обработать сообщение. Попробуйте позже или позвоните: {self.contacts}."
 
+        if datetime.now(MOSCOW).date() != now.date():
+            self.prune()
+            return "Начался новый день. Повторите, пожалуйста, сообщение."
         topics = set(intent.topics)
         if "refuse" in topics:
             return "Могу помочь только с вопросами о ресторане «Авиатор», меню и бронировании."
@@ -146,7 +172,7 @@ class Polza:
             if topic not in topics:
                 continue
             if documents is not None:
-                documents.append(topic)
+                documents.append(f"pdf:{topic}" if PDF_REQUEST.search(text) else topic)
             url = os.getenv(key)
             lines.append(f"{label}: {url}" if url else label)
         if "dates" in topics:

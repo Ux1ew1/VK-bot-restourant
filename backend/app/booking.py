@@ -144,6 +144,15 @@ def review(draft: dict, contacts: str) -> str:
     )
 
 
+def restart_command(text: str) -> str | None:
+    words = " ".join(text.casefold().split()).strip(".! ")
+    if words in {"начать заново", "начать сначала", "сбросить диалог", "/reset"}:
+        return "reset"
+    if words in {"новая бронь", "новая заявка", "новое бронирование"}:
+        return "new"
+    return None
+
+
 def guest_action(text: str, pending: bool) -> str | None:
     words = " ".join(text.lower().replace("ё", "е").replace(",", " ").split()).strip(".! ")
     if "?" in words:

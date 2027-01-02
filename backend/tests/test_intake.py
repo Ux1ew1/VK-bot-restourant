@@ -6,8 +6,8 @@ from sqlalchemy.orm import Session
 from app.booking import guest_action
 from app.intake import Intake, request_engine
 from app.models import BookingRequest, Event
-from datetime import date
-from app.polza import Polza
+from datetime import date, datetime, timedelta
+from app.polza import MOSCOW, Intent, Polza
 from app.ports import FakeVK
 from app.vk import handle
 from test_polza import completion
@@ -120,11 +120,96 @@ def test_ambiguous():
         assert guest_action(text, True) is None
 
 
+def test_idle_timeout(intake, monkeypatch):
+    elapsed = 0
+    monkeypatch.setattr("app.polza.monotonic", lambda: elapsed)
+    intake.dialogue.remember(9, {"guests": 3})
+    intake.dialogue.remember(10, {"guests": 5})
+    elapsed = 1799
+    intake.receive(9, "Меню", 1)
+    elapsed += 1
+    intake.tick()
+    assert 10 not in intake.dialogue.drafts
+    assert intake.dialogue.draft(9) == {"guests": 3}
+    elapsed += 1799
+    intake.tick()
+    assert not intake.dialogue.drafts
+
+
+def test_midnight_pending(intake, monkeypatch):
+    now = datetime(2027, 1, 1, 23, 59, tzinfo=MOSCOW)
+
+    class Clock:
+        @staticmethod
+        def now(tz):
+            return now.astimezone(tz)
+
+    monkeypatch.setattr("app.polza.datetime", Clock)
+    monkeypatch.setattr("app.intake.time.time", lambda: now.timestamp())
+    submit(intake)
+    now += timedelta(minutes=1)
+
+    def parse(text, draft, current):
+        assert draft is None
+        return Intent(topics=["booking"])
+
+    monkeypatch.setattr(intake.dialogue, "parse", parse)
+    intake.receive(9, "Хочу столик", 2)
+    assert intake.dialogue.draft(9) == {}
+    assert status(intake) == "pending"
+    now += timedelta(minutes=9)
+    intake.tick()
+    assert status(intake) == "accepted"
+    assert intake.dialogue.draft(9) == {}
+
+
+def test_restart_commands(intake):
+    submit(intake)
+    intake.receive(9, "Начать заново!", 2)
+    intake.receive(9, "Меню", 3)
+    assert intake.dialogue.draft(9) is None
+    assert status(intake) == "pending"
+    intake.receive(9, "Новая бронь", 4)
+    assert "имя" in intake.channel.sent[-1][1]
+    assert intake.dialogue.draft(9) == {}
+    intake.receive(9, "Да", 5)
+    assert status(intake) == "pending"
+    intake.receive(9, "Отменить заявку №1", 6)
+    assert status(intake) == "cancelled"
+    assert intake.dialogue.draft(9) is not None
+
+
+def test_admin_reset(intake, monkeypatch):
+    monkeypatch.setenv("VK_ADMIN_IDS", "11")
+    submit(intake)
+    intake.dialogue.remember(10, {"guests": 2})
+    intake.receive(10, "/reset 9", 2)
+    assert intake.dialogue.draft(9)
+    intake.receive(11, "/reset 9", 3)
+    intake.receive(9, "Меню", 4)
+    assert intake.dialogue.draft(9) is None
+    assert intake.dialogue.draft(10) == {"guests": 2}
+    assert status(intake) == "pending"
+
+
+def test_separate_requests(intake):
+    submit(intake)
+    intake.receive(9, "Новая бронь", 2)
+    submit(intake, 3)
+    with Session(intake.engine) as db:
+        assert list(db.scalars(select(BookingRequest.status))) == ["pending", "pending"]
+    intake.receive(9, "Подтверждаю", 4)
+    assert intake.dialogue.draft(9) is None
+
+
 def test_menu_during_booking(intake):
     draft = {"name": "Анна", "guests": 3}
     intake.dialogue.remember(9, draft.copy())
     for event_id, (message, expected) in enumerate([
         ("Меню", ("menu",)),
+        ("Скиньте меню для выбора блюд", ("menu",)),
+        ("Меню в PDF", ("pdf:menu",)),
+        ("Пришлите барную карту файлом", ("pdf:bar",)),
         ("Пришлите барную карту", ("bar",)),
         ("Можно кофейную карту?", ("coffee",)),
         ("Пришлите всё меню", ("menu", "bar", "coffee")),

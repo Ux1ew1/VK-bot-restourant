@@ -1,13 +1,14 @@
 import os
 import time
 import logging
+import zlib
 from pathlib import Path
 from dotenv import dotenv_values
 import httpx
 from sqlalchemy.exc import SQLAlchemyError
 from .polza import Polza
 from .intake import Intake, request_engine
-from .menus import DIRECTORY, MENUS
+from .menus import DIRECTORY, MENUS, menu_photos
 from .ports import AIProvider, Channel, FakePolza
 
 
@@ -30,6 +31,29 @@ def handle(event: dict, group: int, channel: Channel, ai: AIProvider | Intake):
         channel.send(peer, ai.reply(text, peer=peer), event_id)
 
 
+class VKError(RuntimeError):
+    def __init__(self, method: str, code: int):
+        super().__init__(code)
+        self.method = method
+        self.code = code
+
+
+def log_failure(operation: str, error: Exception):
+    if isinstance(error, VKError):
+        logging.warning("VK %s: %s code=%d", operation, error.method, error.code)
+    elif isinstance(error, httpx.HTTPStatusError):
+        stage = error.response.extensions.get("vk_stage", "long_poll")
+        logging.warning("VK %s: %s HTTP %d", operation, stage, error.response.status_code)
+    else:
+        logging.warning("VK %s: %s", operation, type(error).__name__)
+
+
+def checked_json(response: httpx.Response, stage: str):
+    response.extensions["vk_stage"] = stage
+    response.raise_for_status()
+    return response.json()
+
+
 class VK:
     def __init__(self, client, token, version):
         self.client = client
@@ -38,10 +62,9 @@ class VK:
     def call(self, method, **params):
         response = self.client.post("https://api.vk.com/method/" + method,
                                     data={**self.auth, **params})
-        response.raise_for_status()
-        data = response.json()
+        data = checked_json(response, method)
         if "error" in data:
-            raise RuntimeError(data["error"]["error_code"])
+            raise VKError(method, int(data["error"]["error_code"]))
         return data["response"]
 
     def first_name(self, peer: int) -> str | None:
@@ -53,33 +76,87 @@ class VK:
             logging.warning("VK profile: %s", type(error).__name__)
         return None
 
+    def upload(self, peer: int, kind: str, name: str, content: bytes) -> dict:
+        photo = kind == "photos"
+        field, mime = ("photo", "image/jpeg") if photo else ("file", "application/pdf")
+        params = {} if photo else {"type": "doc"}
+        # Refresh the temporary URL on failure. Never retry save/send here.
+        for attempt in range(2):
+            try:
+                server = self.call(f"{kind}.getMessagesUploadServer", peer_id=peer, **params)
+                # Do not reuse the upload connection for a different temporary URL.
+                response = self.client.post(server["upload_url"], headers={"Connection": "close"},
+                                            files={field: (name, content, mime)})
+                data = checked_json(response, f"{kind}.upload")
+                if not isinstance(data, dict) or "error" in data or not data.get(field):
+                    raise ValueError("Invalid upload response")
+                if photo and (data["photo"] == "[]" or not data.get("hash") or "server" not in data):
+                    raise ValueError("Incomplete photo response")
+                return data
+            except (httpx.TransportError, httpx.HTTPStatusError, ValueError) as error:
+                if attempt:
+                    raise
+                if isinstance(error, httpx.HTTPStatusError):
+                    status = error.response.status_code
+                    if status < 500 and status not in (408, 410, 429):
+                        raise
+                log_failure(f"{kind}.upload retry", error)
+                time.sleep(0.5)
+
     def upload_menu(self, peer: int, topic: str) -> str:
         title, _ = MENUS[topic]
-        server = self.call("docs.getMessagesUploadServer", peer_id=peer, type="doc")
         path = DIRECTORY / f"{topic}.pdf"
-        with path.open("rb") as stream:
-            response = self.client.post(server["upload_url"], files={
-                "file": (path.name, stream, "application/pdf")
-            })
-        response.raise_for_status()
-        doc = self.call("docs.save", file=response.json()["file"], title=f"Авиатор — {title}.pdf")["doc"]
+        data = self.upload(peer, "docs", path.name, path.read_bytes())
+        doc = self.call("docs.save", file=data["file"], title=f"Авиатор — {title}.pdf")["doc"]
         attachment = f"doc{doc['owner_id']}_{doc['id']}"
         if doc.get("access_key"):
             attachment += "_" + doc["access_key"]
         return attachment
 
+    def upload_photo(self, peer: int, name: str, jpeg: bytes) -> str:
+        data = self.upload(peer, "photos", name, jpeg)
+        photo = self.call("photos.saveMessagesPhoto", server=data["server"],
+                          photo=data["photo"], hash=data["hash"])[0]
+        attachment = f"photo{photo['owner_id']}_{photo['id']}"
+        if photo.get("access_key"):
+            attachment += "_" + photo["access_key"]
+        return attachment
+
     def send(self, peer: int, text: str, event_id: int, *, documents=()):
         attachments = []
-        for topic in documents:
+        for item in documents:
+            topic = item.removeprefix("pdf:")
             try:
-                attachments.append(self.upload_menu(peer, topic))
-            except (OSError, httpx.HTTPError, RuntimeError, KeyError, TypeError, ValueError) as error:
-                logging.warning("VK document: %s", type(error).__name__)
+                if item.startswith("pdf:"):
+                    attachments.append(self.upload_menu(peer, topic))
+                else:
+                    pages = [self.upload_photo(peer, f"{topic}-{i:02}.jpg", jpeg)
+                             for i, jpeg in enumerate(menu_photos(topic), 1)]
+                    attachments.extend(pages)
+            except (OSError, httpx.HTTPError, RuntimeError, KeyError, IndexError, TypeError, ValueError) as error:
+                log_failure("document", error)
                 label, key = MENUS[topic]
                 if not os.getenv(key):
-                    text += f"\nНе удалось прикрепить файл «{label}». Повторите запрос чуть позже."
-        params = {"attachment": ",".join(attachments)} if attachments else {}
-        self.call("messages.send", peer_id=peer, message=text, random_id=event_id, **params)
+                    message = (f"Не удалось прикрепить файл «{label}»." if item.startswith("pdf:")
+                               else f"Не удалось отправить фотографии «{label}».")
+                    if not isinstance(error, VKError) or error.code not in (7, 15):
+                        message += " Повторите запрос чуть позже."
+                    lines = text.split("\n")
+                    if label in lines:
+                        lines[lines.index(label)] = message
+                        text = "\n".join(lines)
+                    else:
+                        text += "\n" + message
+        for offset in range(0, max(1, len(attachments)), 10):
+            batch = attachments[offset:offset + 10]
+            params = {"attachment": ",".join(batch)} if batch else {}
+            # Keep the original id for the reply. VK deduplicates sends by random_id.
+            if offset:
+                batch_id = (zlib.crc32(f"menu:{peer}:{event_id}:{offset}".encode()) & 0x7fffffff) or 1
+            else:
+                batch_id = event_id
+            self.call("messages.send", peer_id=peer, message=text if not offset else "Меню (продолжение)",
+                      random_id=batch_id, **params)
 
 
 def run():
@@ -116,7 +193,7 @@ def run():
                 for event in batch.get("updates", []):
                     handle(event, group, vk, ai)
             except (httpx.HTTPError, RuntimeError, KeyError, ValueError, SQLAlchemyError) as error:
-                logging.warning("VK retry: %s", type(error).__name__)
+                log_failure("retry", error)
                 server = None
                 time.sleep(5)
 
